@@ -274,6 +274,40 @@ def msl_hom_analytic(prior_var):
     s2 = prior_var
     return s2 - 4*s2**2 / (3*np.exp(4*s2) - 1)
 
+# ============================== VAN TREES (functions) ==============================
+def quantum_fisher_info(rho, G, cutoff=1e-12):
+    """
+    SLD QFI of rho(theta) = e^{-i theta G} rho e^{i theta G}:
+        F_Q = 2 sum_{ij} (l_i - l_j)^2 / (l_i + l_j) |<i|G|j>|^2.
+    For the squeezing group this is theta-independent, so evaluating it on rho_ref is enough.
+    """
+    lam, U = la.eigh(0.5 * (rho + rho.conj().T))
+    G_eig = U.conj().T @ G @ U
+    lsum = np.add.outer(lam, lam)
+    ldiff = np.subtract.outer(lam, lam)
+    keep = lsum > cutoff * lam.max()
+    return float(2.0 * np.sum(np.where(keep, ldiff**2 / np.where(keep, lsum, 1.0), 0.0)
+                              * np.abs(G_eig)**2))
+
+def prior_fisher_info(prior_var_target):
+    """
+    F_prior = int p'(theta)^2 / p(theta) dtheta on the same grid used in compute_msl_for_prior_width.
+    Equals 1/sigma_0^2 for the Gaussian prior. Undefined (infinite) for the uniform prior -> NaN.
+    """
+    if prior_type == 'uniform':
+        return np.nan
+    theta_scale = theta_scale_from_variance(prior_var_target, prior_type)
+    half = grid_half_width(theta_scale, prior_type, grid_sigmas)
+    theta_grid = np.linspace(theta0 - half, theta0 + half, theta_pts)
+    dtheta = theta_grid[1] - theta_grid[0]
+    prior = get_prior(theta_grid, prior_type, theta0, theta_scale)
+    if prior_type == 'gaussian':
+        return float(np.sum((theta_grid - theta0)**2 * prior) * dtheta / theta_scale**4)
+    dp = np.gradient(prior, dtheta)
+    mask = prior > 1e-300
+    return float(np.sum(dp[mask]**2 / prior[mask]) * dtheta)
+# ===================================================================================
+
 def compute_msl_for_prior_width(prior_var_target):
     """
     Compute, for one prior width:
@@ -387,16 +421,16 @@ def compute_msl_for_prior_width(prior_var_target):
             msl_quad_bayes, msl_homodyne, phi_hom, alpha['quad'],
             b_linear_max, excess_norm, ortho_max, leak, n_mean)
 
-######### -------------------------------------------------------------- Main program --------------------------------------------------------------#########
+######### -------------------- Main program --------------------
 
 
 ### Note: having a displaced probe: i.e. using a coherent state probe or having non-zero x0,p0 means, the quadratic subspaces will be suboptimal. I intend to add this change soon...
 
-# -------------------------- User parameters --------------------------
-N = 120  # Fock truncation
+# --------------- User parameters --------------
+N = 240  # Fock truncation
 
 # Reference state parameters
-ref_state_type = 'vacuum'     # Options: 'vacuum', 'coherent', 'thermal', 'squeezed_vacuum', or 'squeezed_thermal'
+ref_state_type = 'thermal'     # Options: 'vacuum', 'coherent', 'thermal', 'squeezed_vacuum', or 'squeezed_thermal'
 x0, p0 = 0.0, 0.0             # Additional known displacement of the probe
 alpha_coherent = 0.1 + 0.5j   # Coherent state amplitude (if coherent)
 n_thermal = 0.1               # Thermal photons (if thermal)
@@ -407,13 +441,13 @@ phi_squeeze = 0.0             # Squeezing angle of the probe (0 for q-squeezed)
 prior_type = 'gaussian'       # Options: 'gaussian', 'two_gaussian', or 'uniform'
 theta0 = 0.0                  # Prior mean for theta
 theta_pts = 2000              # Number of grid points for theta
-grid_sigmas = 5             # Gaussian priors are represented out to +/- this many sigma
+grid_sigmas = 5               # Gaussian priors are represented out to +/- this many sigma
 
 # Prior widths, given directly as the target prior variances sigma_0^2 to sweep.
 sigma_pts = 25
 prior_var_requested = np.logspace(-3.0, 0.25, sigma_pts)
 
-safety_factor = 1            # Ensures the Fock truncation is enough (5 is mostly safe. Check max Fock-truncation leakage to see its' not too high)
+safety_factor = 1 # Ensures the Fock truncation is enough (5 is mostly safe. Check max Fock-truncation leakage to see its' not too high)
 
 # ---- Feasibility: keep only the widths whose theta grid fits inside the truncation ----
 moments = probe_moments(ref_state_type, x0, p0, alpha_coherent, n_thermal, r_squeeze,phi_squeeze)
@@ -546,9 +580,30 @@ if __name__ == '__main__':
               f"{np.max(np.abs(arrays['msl_quad_hom']/hom_ana - 1)):.2e}")
         print(f"  max |L(V_quad)/Eq.62b - 1|                   = "
               f"{np.max(np.abs(arrays['msl_quad']/quad_ana - 1)):.2e}")
+        #print("  per-width |L(V_quad)/Eq.62b - 1|:", np.round(np.abs(arrays['msl_quad'] / quad_ana - 1), 4))
 
     print(f"  max Fock-truncation leakage (top 3 levels)   = {np.max(arrays['trunc_leak']):.2e}")
     print(f"  max <n> under rho0                           = {np.max(arrays['n_mean']):.2f}  (N = {N})")
+
+    # ============================== VAN TREES (compute) ==============================
+    rho_ref_vt = reference_state(ref_state_type, x0=x0, p0=p0, alpha=alpha_coherent,
+                                 n_th=n_thermal, r=r_squeeze, phi=phi_squeeze)
+    G_sq = 1j * 0.5 * (a @ a - adag @ adag)          # same generator as squeeze_op
+    F_Q = quantum_fisher_info(rho_ref_vt, G_sq)
+    F_prior = np.array([prior_fisher_info(v) for v in prior_var_values])
+    arrays['F_prior'] = F_prior
+    arrays['msl_van_trees'] = 1.0 / (F_Q + F_prior)
+
+    print(f"  F_Q (numerical, theta-independent)           = {F_Q:.6f}")
+    if prior_type == 'gaussian':
+        print(f"  max |F_prior * {sigma2_unicode} - 1|                       = "
+              f"{np.max(np.abs(F_prior * prior_var - 1)):.2e}")
+    vt = arrays['msl_van_trees']
+    if np.all(np.isfinite(vt)):
+        # L(S) must sit above the bound. A violation at the widest widths signals Fock truncation error.
+        print(f"  min [L(S) - L_VT] / L_VT                     = "
+              f"{np.min((arrays['msl_bayes'] - vt) / vt):.2e}   (should be >= 0)")
+    # =================================================================================
 
     # ---------------- Save ----------------
     out_dir = Path(__file__).parent / 'data'
@@ -583,6 +638,7 @@ if __name__ == '__main__':
         Vqq=float(moments[2]),
         Vpp=float(moments[3]),
     )
+    metadata['F_Q'] = float(F_Q) # For van Trees
     with open(out_dir / f'{stem}.json', 'w') as f:
         json.dump(metadata, f, indent=2)
     print(f"Saved metadata \u2192 data/{stem}.json")
